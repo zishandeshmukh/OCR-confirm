@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import { createRoot } from 'react-dom/client';
-import './src/index.css';
+import '@/src/index.css';
 import { 
   Search, Users, User, Home, FileText, BarChart3, PieChart, 
   Download, Upload, Filter, ChevronLeft, ChevronRight, ArrowUpDown, ArrowUp, ArrowDown,
