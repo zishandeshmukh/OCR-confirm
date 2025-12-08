@@ -192,6 +192,26 @@ ipcMain.handle('dialog:openFile', async (event, options) => {
   return result;
 });
 
+ipcMain.handle('dialog:openFolder', async (event) => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    properties: ['openDirectory']
+  });
+  return result;
+});
+
+ipcMain.handle('dialog:openMultipleFiles', async (event, options) => {
+  const result = await dialog.showOpenDialog(mainWindow, {
+    properties: ['openFile', 'multiSelections'],
+    filters: options?.filters || [
+      { name: 'PDF Files', extensions: ['pdf'] },
+      { name: 'Images', extensions: ['jpg', 'jpeg', 'png'] },
+      { name: 'CSV Files', extensions: ['csv'] },
+      { name: 'All Files', extensions: ['*'] }
+    ]
+  });
+  return result;
+});
+
 ipcMain.handle('dialog:saveFile', async (event, options) => {
   const result = await dialog.showSaveDialog(mainWindow, {
     defaultPath: options?.defaultPath || 'voter_export.csv',
@@ -207,6 +227,30 @@ ipcMain.handle('file:read', async (event, filePath) => {
   try {
     const data = fs.readFileSync(filePath);
     return { success: true, data: data.toString('base64'), path: filePath };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
+
+ipcMain.handle('file:readAsBuffer', async (event, filePath) => {
+  try {
+    const data = fs.readFileSync(filePath);
+    return { success: true, data: Buffer.from(data), path: filePath };
+  } catch (error) {
+    return { success: false, error: error.message };
+  }
+});
+
+ipcMain.handle('folder:listFiles', async (event, folderPath) => {
+  try {
+    const files = fs.readdirSync(folderPath);
+    const pdfFiles = files
+      .filter(file => file.toLowerCase().endsWith('.pdf'))
+      .map(file => ({
+        name: file,
+        path: path.join(folderPath, file)
+      }));
+    return { success: true, files: pdfFiles };
   } catch (error) {
     return { success: false, error: error.message };
   }

@@ -17,10 +17,11 @@ import * as pdfjsLib from 'pdfjs-dist';
 
 // --- CONFIGURATION ---
 
-// DESKTOP APP CONFIG - Embedded API Key for 20 computers
+// DESKTOP APP CONFIG - Desktop defaults (no embedded API key)
 const DESKTOP_CONFIG = {
-  // Your PAID Gemini API Key - shared across all employee computers
-  EMBEDDED_API_KEY: 'AIzaSyBM_EBIoCLHRpllWDfU6ToxNXHkjy3u-OE', // Replace with your paid key
+  // Optional embedded API key. Keep empty in source; use .env/.env.local instead.
+  // The app will primarily read the key from Vite env (VITE_API_KEY) or localStorage.
+  EMBEDDED_API_KEY: '',
   
   // ============ SPEED PROFILES FOR 20 DEVICES ============
   // Choose based on how many computers are actively processing at once
@@ -144,28 +145,29 @@ const isElectron = () => {
 
 // 1. Robust API Key Retrieval (Updated for Desktop)
 const getApiKey = () => {
-  // Priority 1: Local Storage (Admin Override)
+  // Priority 1: Local Storage (Admin Override via UI)
   if (typeof localStorage !== 'undefined') {
     const stored = localStorage.getItem('GEMINI_API_KEY');
     if (stored && stored.trim() !== '') return stored.trim();
   }
 
-  // Priority 2: Embedded Desktop Key (for distributed app)
-  if (DESKTOP_CONFIG.EMBEDDED_API_KEY) {
-    return DESKTOP_CONFIG.EMBEDDED_API_KEY;
-  }
-
-  // Priority 3: Vite Environment Variable
+  // Priority 2: Vite Environment Variable (.env / .env.local)
   // @ts-ignore
   if (typeof import.meta !== 'undefined' && import.meta.env && import.meta.env.VITE_API_KEY) {
     // @ts-ignore
     return import.meta.env.VITE_API_KEY;
   }
 
-  // Priority 4: Process Environment
+  // Priority 3: Process Environment (Electron / Node side)
   if (typeof process !== 'undefined' && process.env && process.env.API_KEY) {
     return process.env.API_KEY;
   }
+
+  // Optional embedded desktop key as last fallback (kept empty by default)
+  if (DESKTOP_CONFIG.EMBEDDED_API_KEY && DESKTOP_CONFIG.EMBEDDED_API_KEY.trim() !== '') {
+    return DESKTOP_CONFIG.EMBEDDED_API_KEY.trim();
+  }
+
   return '';
 };
 
@@ -331,6 +333,42 @@ const fileToBase64 = (file: File): Promise<string> => {
   });
 };
 
+// Electron file helpers
+const electronFileToBase64 = async (filePath: string): Promise<string> => {
+  if (!isElectron() || !(window as any).electronAPI) {
+    throw new Error('Electron API not available');
+  }
+  const result = await (window as any).electronAPI.readFile(filePath);
+  if (!result.success) {
+    throw new Error(result.error || 'Failed to read file');
+  }
+  return result.data;
+};
+
+const electronFileToBlob = async (filePath: string): Promise<Blob> => {
+  if (!isElectron() || !(window as any).electronAPI) {
+    throw new Error('Electron API not available');
+  }
+  const result = await (window as any).electronAPI.readFile(filePath);
+  if (!result.success) {
+    throw new Error(result.error || 'Failed to read file');
+  }
+  // Convert base64 to Blob
+  const binaryString = atob(result.data);
+  const bytes = new Uint8Array(binaryString.length);
+  for (let i = 0; i < binaryString.length; i++) {
+    bytes[i] = binaryString.charCodeAt(i);
+  }
+  // Detect MIME type from extension
+  const ext = filePath.toLowerCase().split('.').pop();
+  let mimeType = 'application/octet-stream';
+  if (ext === 'pdf') mimeType = 'application/pdf';
+  else if (['jpg', 'jpeg'].includes(ext || '')) mimeType = 'image/jpeg';
+  else if (ext === 'png') mimeType = 'image/png';
+  
+  return new Blob([bytes], { type: mimeType });
+};
+
 const getInitials = (name: string) => {
   return (name || 'Unknown')
     .split(' ')
@@ -479,31 +517,60 @@ const loadBackupFromDB = async (): Promise<Voter[] | null> => {
 };
 
 // --- AUTH HELPERS ---
+const DEFAULT_ADMIN: UserAccount = { username: 'admin', password: 'admin', role: 'admin' };
+
 const getUsers = (): UserAccount[] => {
-    if (typeof localStorage === 'undefined') return [];
+    if (typeof localStorage === 'undefined') return [DEFAULT_ADMIN];
     try {
         const usersJson = localStorage.getItem('VOTER_APP_USERS');
+        let users: UserAccount[] = [];
+        
         if (usersJson) {
-            const users = JSON.parse(usersJson);
-            // Validate that we have a valid array with at least one admin
-            if (Array.isArray(users) && users.length > 0) {
-                const hasAdmin = users.some(u => u.role === 'admin');
-                if (hasAdmin) {
-                    return users;
-                }
+            users = JSON.parse(usersJson);
+            if (!Array.isArray(users)) {
+                users = [];
             }
         }
+        
+        // Always ensure default admin exists (preserve employees and other admins)
+        const hasDefaultAdmin = users.some(u => u.username === 'admin' && u.role === 'admin');
+        if (!hasDefaultAdmin) {
+            // Preserve employees and other admins, add default admin
+            const employees = users.filter(u => u.role === 'employee');
+            const otherAdmins = users.filter(u => u.role === 'admin');
+            users = [DEFAULT_ADMIN, ...otherAdmins, ...employees];
+            localStorage.setItem('VOTER_APP_USERS', JSON.stringify(users));
+        }
+        
+        return users;
     } catch (e) {
         console.error('Error parsing users from localStorage:', e);
+        // Return default admin on error
+        const defaultUsers = [DEFAULT_ADMIN];
+        localStorage.setItem('VOTER_APP_USERS', JSON.stringify(defaultUsers));
+        return defaultUsers;
     }
-    // Default Admin if no valid users exist or parsing failed
-    const defaultAdmin: UserAccount = { username: 'admin', password: 'admin', role: 'admin' };
-    localStorage.setItem('VOTER_APP_USERS', JSON.stringify([defaultAdmin]));
-    return [defaultAdmin];
 };
 
 const saveUsers = (users: UserAccount[]) => {
     if (typeof localStorage === 'undefined') return;
+    
+    // Always ensure default admin exists with password 'admin' - never allow deletion or password change
+    const hasDefaultAdmin = users.some(u => u.username === 'admin' && u.role === 'admin');
+    if (!hasDefaultAdmin) {
+        // If default admin is missing, add it back (preserve employees and other admins)
+        const employees = users.filter(u => u.role === 'employee');
+        const otherAdmins = users.filter(u => u.role === 'admin');
+        users = [DEFAULT_ADMIN, ...otherAdmins, ...employees];
+    } else {
+        // Ensure default admin always has password 'admin' (reset if changed)
+        users = users.map(u => 
+            u.username === 'admin' && u.role === 'admin' 
+                ? { ...u, password: 'admin' } // Always keep default password
+                : u
+        );
+    }
+    
     localStorage.setItem('VOTER_APP_USERS', JSON.stringify(users));
 };
 
@@ -524,11 +591,9 @@ const LoginScreen = ({ onLogin }: { onLogin: (user: UserAccount) => void }) => {
         
         if (user) {
             onLogin(user);
-        } else if (admins.length === 0) {
-            // No admins exist - this shouldn't happen but handle it
-            setError('No admin accounts found. Try username: admin, password: admin');
         } else {
-            setError('Invalid admin credentials');
+            // Always show default credentials hint
+            setError('Invalid credentials. Default: username: admin, password: admin');
         }
     };
 
@@ -699,24 +764,6 @@ const LoginScreen = ({ onLogin }: { onLogin: (user: UserAccount) => void }) => {
                     <button type="submit" className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-bold rounded-xl shadow-lg transition-all">
                         🔐 Admin Sign In
                     </button>
-                    
-                    <button 
-                        type="button"
-                        onClick={() => {
-                            if (confirm('⚠️ Reset admin account to default?\n\nThis will create a fresh admin account:\nUsername: admin\nPassword: admin\n\nAll other user accounts will be preserved.')) {
-                                const users = getUsers().filter(u => u.role !== 'admin');
-                                const defaultAdmin: UserAccount = { username: 'admin', password: 'admin', role: 'admin' };
-                                saveUsers([defaultAdmin, ...users]);
-                                setUsername('admin');
-                                setPassword('admin');
-                                setError('');
-                                alert('✅ Admin reset! Use:\nUsername: admin\nPassword: admin');
-                            }
-                        }}
-                        className="w-full py-2 text-xs text-rose-500 hover:text-rose-600 transition-all"
-                    >
-                        🔄 Reset Admin Account
-                    </button>
                 </form>
                 
                 <button 
@@ -728,7 +775,7 @@ const LoginScreen = ({ onLogin }: { onLogin: (user: UserAccount) => void }) => {
             </div>
             
             <p className="mt-8 text-xs text-slate-400">
-                Default: admin / admin
+                Default credentials: <span className="font-semibold text-slate-600 dark:text-slate-300">admin</span> / <span className="font-semibold text-slate-600 dark:text-slate-300">admin</span>
             </p>
         </div>
     );
@@ -744,6 +791,12 @@ const UserManagementModal = ({ onClose }: { onClose: () => void }) => {
     const [newAdminPassword, setNewAdminPassword] = useState('');
     const [passwordSuccess, setPasswordSuccess] = useState('');
 
+    // Ensure default admin exists when modal opens
+    useEffect(() => {
+        const refreshedUsers = getUsers();
+        setUsers(refreshedUsers);
+    }, []);
+
     const handleAddUser = (e: React.FormEvent) => {
         e.preventDefault();
         if(!newUsername || !newPassword) {
@@ -758,6 +811,12 @@ const UserManagementModal = ({ onClose }: { onClose: () => void }) => {
         
         if(newPassword.length < 3) {
             setError('Password must be at least 3 characters');
+            return;
+        }
+        
+        // Prevent using 'admin' as username (reserved for default admin)
+        if(newUsername.toLowerCase() === 'admin') {
+            setError("Username 'admin' is reserved. Please choose a different username.");
             return;
         }
         
@@ -826,7 +885,14 @@ const UserManagementModal = ({ onClose }: { onClose: () => void }) => {
 
                 {/* Admin Users Section */}
                 <div className="mb-6">
-                    <h3 className="text-xs font-bold text-slate-500 uppercase tracking-widest mb-3">Admin Accounts</h3>
+                    <div className="flex items-center justify-between mb-3">
+                        <h3 className="text-xs font-bold text-slate-500 uppercase tracking-widest">Admin Accounts</h3>
+                    </div>
+                    <div className="mb-3 p-2 bg-blue-50 dark:bg-blue-900/20 border border-blue-200 dark:border-blue-800 rounded-lg">
+                        <p className="text-xs text-blue-700 dark:text-blue-300">
+                            ℹ️ <strong>Default Admin:</strong> The account <code className="bg-blue-100 dark:bg-blue-900/50 px-1 rounded">admin</code> always uses password <code className="bg-blue-100 dark:bg-blue-900/50 px-1 rounded">admin</code> and cannot be deleted or have its password changed.
+                        </p>
+                    </div>
                     <div className="space-y-2">
                         {users.filter(u => u.role === 'admin').map((user, idx) => (
                             <div key={idx} className="p-3 bg-indigo-50 dark:bg-indigo-900/20 border border-indigo-100 dark:border-indigo-800 rounded-xl">
@@ -841,27 +907,33 @@ const UserManagementModal = ({ onClose }: { onClose: () => void }) => {
                                         </div>
                                     </div>
                                     <div className="flex items-center gap-2">
-                                        <button 
-                                            onClick={() => {
-                                                setChangingPasswordFor(changingPasswordFor === user.username ? null : user.username);
-                                                setNewAdminPassword('');
-                                                setError('');
-                                            }}
-                                            className="px-2 py-1 text-xs font-medium text-indigo-600 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 rounded-lg transition-colors"
-                                        >
-                                            {changingPasswordFor === user.username ? '✕ Cancel' : '🔑 Change Password'}
-                                        </button>
-                                        {user.username !== 'admin' && (
-                                            <button 
-                                                onClick={() => handleDeleteUser(user.username)}
-                                                className="p-1 text-rose-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-900/20 rounded transition-colors"
-                                            >
-                                                <Trash2 className="w-4 h-4" />
-                                            </button>
+                                        {user.username === 'admin' ? (
+                                            <span className="px-2 py-1 text-xs font-medium text-slate-500 dark:text-slate-400 italic">
+                                                Default admin (password always: admin)
+                                            </span>
+                                        ) : (
+                                            <>
+                                                <button 
+                                                    onClick={() => {
+                                                        setChangingPasswordFor(changingPasswordFor === user.username ? null : user.username);
+                                                        setNewAdminPassword('');
+                                                        setError('');
+                                                    }}
+                                                    className="px-2 py-1 text-xs font-medium text-indigo-600 hover:bg-indigo-100 dark:hover:bg-indigo-900/50 rounded-lg transition-colors"
+                                                >
+                                                    {changingPasswordFor === user.username ? '✕ Cancel' : '🔑 Change Password'}
+                                                </button>
+                                                <button 
+                                                    onClick={() => handleDeleteUser(user.username)}
+                                                    className="p-1 text-rose-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-900/20 rounded transition-colors"
+                                                >
+                                                    <Trash2 className="w-4 h-4" />
+                                                </button>
+                                            </>
                                         )}
                                     </div>
                                 </div>
-                                {changingPasswordFor === user.username && (
+                                {changingPasswordFor === user.username && user.username !== 'admin' && (
                                     <div className="mt-3 pt-3 border-t border-indigo-200 dark:border-indigo-700">
                                         <div className="flex gap-2">
                                             <input 
@@ -1609,6 +1681,28 @@ const Dashboard = ({ user, onLogout }: { user: UserAccount, onLogout: () => void
     loadData();
   }, [initialVoters]);
 
+  // Electron menu event handlers
+  useEffect(() => {
+    if (!isElectron() || !(window as any).electronAPI) return;
+
+    const cleanupImport = (window as any).electronAPI.onMenuImportPdf(() => {
+      // Trigger file input click - find the unified upload input
+      const fileInput = document.querySelector<HTMLInputElement>('input[type="file"][accept*="csv"]');
+      if (fileInput) {
+        fileInput.click();
+      }
+    });
+
+    const cleanupExport = (window as any).electronAPI.onMenuExport(() => {
+      setShowExportModal(true);
+    });
+
+    return () => {
+      if (cleanupImport) cleanupImport();
+      if (cleanupExport) cleanupExport();
+    };
+  }, []);
+
   const addToast = (message: string, type: 'success' | 'error' | 'info') => {
     const id = Date.now();
     setToasts(prev => [...prev, { id, message, type }]);
@@ -1638,16 +1732,25 @@ const Dashboard = ({ user, onLogout }: { user: UserAccount, onLogout: () => void
     // AUTO-BACKUP: IndexedDB
     await saveBackupToDB(newVoters);
 
-    // LIVE SAVE: File System Access API
+    // LIVE SAVE: Electron or File System Access API
     if (isLiveSaveActive && fileHandle) {
         try {
-           const writable = await fileHandle.createWritable();
-           const header = "Serial No,ID,Name,Name (En),Relative's Name,Relative's Name (En),House No,Age,Gender,Status\n";
-           const rows = newVoters.map(v => 
-             `${v.serialNo},${v.id},"${v.name}","${v.nameEn || ''}","${v.relativeName}","${v.relativeNameEn || ''}",${v.houseNo},${v.age},${v.gender},${v.status}`
-           ).join('\n');
-           await writable.write(header + rows);
-           await writable.close();
+          const header = "Serial No,ID,Name,Name (En),Relative's Name,Relative's Name (En),House No,Age,Gender,Status\n";
+          const rows = newVoters.map(v => 
+            `${v.serialNo},${v.id},"${v.name}","${v.nameEn || ''}","${v.relativeName}","${v.relativeNameEn || ''}",${v.houseNo},${v.age},${v.gender},${v.status}`
+          ).join('\n');
+          
+          // Electron path
+          if (isElectron() && (window as any).electronAPI && (fileHandle as any).path) {
+            await (window as any).electronAPI.writeFile((fileHandle as any).path, header + rows);
+          } 
+          // Web path (File System Access API)
+          else if ((fileHandle as any).createWritable) {
+            // @ts-ignore
+            const writable = await fileHandle.createWritable();
+            await writable.write(header + rows);
+            await writable.close();
+          }
         } catch (e) {
            console.error("Live Save Failed", e);
            setIsLiveSaveActive(false);
@@ -1723,6 +1826,7 @@ const Dashboard = ({ user, onLogout }: { user: UserAccount, onLogout: () => void
   
   // Modals & Progress
   const [isProcessing, setIsProcessing] = useState(false);
+  const [isBatchProcessing, setIsBatchProcessing] = useState(false);
   const [processProgress, setProcessProgress] = useState(0);
   const [isProcessComplete, setIsProcessComplete] = useState(false);
   const [newVoterCount, setNewVoterCount] = useState(0);
@@ -1739,6 +1843,20 @@ const Dashboard = ({ user, onLogout }: { user: UserAccount, onLogout: () => void
   // Cost Calculator
   const [showCostCalc, setShowCostCalc] = useState(false);
 
+  // Keep track of last PDF extraction session voters (for batch export)
+  const lastSessionVotersRef = useRef<Voter[]>([]);
+
+  // Admin-only modal guards
+  const openUserModal = () => {
+    if (user.role !== 'admin') return;
+    setShowUserModal(true);
+  };
+
+  const openApiKeyModal = () => {
+    if (user.role !== 'admin') return;
+    setShowApiKeyModal(true);
+  };
+
   const removeToast = (id: number) => {
     setToasts(prev => prev.filter(t => t.id !== id));
   };
@@ -1754,6 +1872,37 @@ const Dashboard = ({ user, onLogout }: { user: UserAccount, onLogout: () => void
         return;
     }
 
+    // Electron path
+    if (isElectron() && (window as any).electronAPI) {
+      try {
+        const result = await (window as any).electronAPI.saveFile({
+          defaultPath: `voter_list_${new Date().toISOString().slice(0,10)}.csv`,
+          filters: [{ name: 'CSV Files', extensions: ['csv'] }]
+        });
+        
+        if (result.canceled || !result.filePath) {
+          return;
+        }
+        
+        setFileHandle({ path: result.filePath }); // Store path for Electron
+        setIsLiveSaveActive(true);
+        addToast("Live Save Active! Data is writing to disk.", 'success');
+        
+        // Initial Write
+        const header = "Serial No,ID,Name,Name (En),Relative's Name,Relative's Name (En),House No,Age,Gender,Status\n";
+        const rows = allVoters.map(v => 
+             `${v.serialNo},${v.id},"${v.name}","${v.nameEn || ''}","${v.relativeName}","${v.relativeNameEn || ''}",${v.houseNo},${v.age},${v.gender},${v.status}`
+        ).join('\n');
+        await (window as any).electronAPI.writeFile(result.filePath, header + rows);
+      } catch (err: any) {
+        console.error("Live save cancelled or failed", err);
+        setIsLiveSaveActive(false);
+        addToast("Live Save failed to start.", 'error');
+      }
+      return;
+    }
+
+    // Web path (File System Access API)
     if (!('showSaveFilePicker' in window)) {
         addToast("Feature not supported in this browser.", 'error');
         return;
@@ -1843,6 +1992,121 @@ const Dashboard = ({ user, onLogout }: { user: UserAccount, onLogout: () => void
       result = result.replace(new RegExp(d, 'g'), i.toString());
     });
     return result;
+  };
+
+  // Helper to run export for an arbitrary data set using the same logic as ExportModal
+  const runExportForData = async (data: Voter[], config: ExportConfig, fileBaseName?: string) => {
+    const sourceData = data;
+    const dateStr = new Date().toISOString().slice(0, 10);
+    const baseName = fileBaseName || `voter_export_${dateStr}`;
+
+    if (config.format === 'csv') {
+      const headerRow = config.columns.map(c => c.label).join(',');
+      const rows = sourceData.map(v => {
+        return config.columns.map(col => {
+          const val = v[col.key as keyof Voter];
+          return `"${val || ''}"`;
+        }).join(',');
+      });
+      const csvContent = [headerRow, ...rows].join('\n');
+      
+      // Electron path
+      if (isElectron() && (window as any).electronAPI) {
+        try {
+          const result = await (window as any).electronAPI.saveFile({
+            defaultPath: `${baseName}.csv`,
+            filters: [{ name: 'CSV Files', extensions: ['csv'] }]
+          });
+          
+          if (!result.canceled && result.filePath) {
+            const writeResult = await (window as any).electronAPI.writeFile(result.filePath, "\uFEFF" + csvContent);
+            if (writeResult.success) {
+              addToast(`Exported to ${result.filePath}`, 'success');
+            } else {
+              addToast(`Export failed: ${writeResult.error}`, 'error');
+            }
+          }
+          return;
+        } catch (err) {
+          console.error('Electron export error:', err);
+          addToast('Export failed. Falling back to browser download.', 'error');
+        }
+      }
+      
+      // Web path (browser download)
+      const blob = new Blob(["\uFEFF" + csvContent], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.setAttribute('download', `${baseName}.csv`);
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      return;
+    }
+
+    // Excel (XLS) export logic - HTML table method
+    const header = config.columns.map(c => `<th>${c.label}</th>`).join('');
+    const rowsHtml = sourceData.map(v =>
+      `<tr>${config.columns.map(c => {
+         const val = v[c.key as keyof Voter];
+         return `<td>${val || ''}</td>`;
+      }).join('')}</tr>`
+    ).join('');
+
+    const html = `
+      <html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40">
+      <head>
+        <!--[if gte mso 9]><xml><x:ExcelWorkbook><x:ExcelWorksheets><x:ExcelWorksheet><x:Name>Voters</x:Name><x:WorksheetOptions><x:DisplayGridlines/></x:WorksheetOptions></x:ExcelWorksheet></x:ExcelWorksheets></x:ExcelWorkbook></xml><![endif]-->
+        <meta charset="UTF-8">
+        <style>td { mso-number-format:"@"; } </style>
+      </head>
+      <body>
+        <table>
+          <thead><tr>${header}</tr></thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </body>
+      </html>
+    `;
+
+    // Electron path
+    if (isElectron() && (window as any).electronAPI) {
+      try {
+        const result = await (window as any).electronAPI.saveFile({
+          defaultPath: `${baseName}.xls`,
+          filters: [
+            { name: 'Excel Files', extensions: ['xls', 'xlsx'] },
+            { name: 'All Files', extensions: ['*'] }
+          ]
+        });
+        
+        if (!result.canceled && result.filePath) {
+          const writeResult = await (window as any).electronAPI.writeFile(result.filePath, html);
+          if (writeResult.success) {
+            addToast(`Exported to ${result.filePath}`, 'success');
+          } else {
+            addToast(`Export failed: ${writeResult.error}`, 'error');
+          }
+        }
+        return;
+      } catch (err) {
+        console.error('Electron export error:', err);
+        addToast('Export failed. Falling back to browser download.', 'error');
+      }
+    }
+    
+    // Web path (browser download)
+    const blob = new Blob([html], { type: 'application/vnd.ms-excel' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.setAttribute('download', `${baseName}.xls`);
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
   };
 
   // --- SMART PAGE TYPE DETECTION ---
@@ -2355,6 +2619,9 @@ OUTPUT:` });
         });
         currentSessionVoters = Array.from(seen.values());
 
+        // Expose this session's voters for batch export
+        lastSessionVotersRef.current = currentSessionVoters;
+
         // Final Save
         await updateVotersWithHistory([...allVoters, ...currentSessionVoters]);
         
@@ -2508,6 +2775,137 @@ OUTPUT:` });
     readNextChunk();
   };
 
+  // --- BATCH FOLDER HANDLER (Electron + Web via showDirectoryPicker) ---
+  const handleBatchFolderClick = async () => {
+    let pdfEntries: { file: File; name: string; path?: string }[] = [];
+
+    try {
+      // Electron path
+      if (isElectron() && (window as any).electronAPI) {
+        const result = await (window as any).electronAPI.openFolder();
+        if (result.canceled || !result.filePaths || result.filePaths.length === 0) {
+          return;
+        }
+        
+        const folderPath = result.filePaths[0];
+        const listResult = await (window as any).electronAPI.listFolderFiles(folderPath);
+        
+        if (!listResult.success || listResult.files.length === 0) {
+          addToast('No PDF files in selected folder.', 'error');
+          return;
+        }
+
+        // Convert Electron file paths to File objects
+        for (const fileInfo of listResult.files) {
+          try {
+            const blob = await electronFileToBlob(fileInfo.path);
+            const file = new File([blob], fileInfo.name, { type: 'application/pdf' });
+            pdfEntries.push({ file, name: fileInfo.name, path: fileInfo.path });
+          } catch (err) {
+            console.error(`Failed to read ${fileInfo.name}:`, err);
+          }
+        }
+      } 
+      // Web path (Chromium-based browsers)
+      else if (typeof window !== 'undefined' && 'showDirectoryPicker' in window) {
+        // @ts-ignore - showDirectoryPicker is not in standard TS lib yet
+        const dirHandle = await window.showDirectoryPicker();
+        
+        // Iterate top-level entries and collect PDFs
+        // @ts-ignore
+        for await (const entry of dirHandle.values()) {
+          if (entry.kind === 'file' && entry.name.toLowerCase().endsWith('.pdf')) {
+            const file = await entry.getFile();
+            pdfEntries.push({ file, name: entry.name });
+          }
+        }
+      } else {
+        addToast('Batch folder requires Electron app or Chromium-based browser (Chrome / Edge).', 'error');
+        return;
+      }
+
+      if (pdfEntries.length === 0) {
+        addToast('No PDF files in selected folder.', 'error');
+        return;
+      }
+
+      setIsBatchProcessing(true);
+      let processedCount = 0;
+      let totalExtracted = 0;
+      
+      for (const { file, name } of pdfEntries) {
+        setProcessTitle(`Batch PDF Extraction (${processedCount + 1}/${pdfEntries.length})`);
+        setCurrentFileName(name);
+        setProcessDetail(`Processing ${name}... (${processedCount + 1}/${pdfEntries.length})`);
+        setIsProcessing(true);
+        setIsProcessComplete(false);
+
+        try {
+          // Run normal PDF processing
+          await handlePdfProcessing(file);
+          const added = lastSessionVotersRef.current || [];
+          totalExtracted += added.length;
+          processedCount++;
+          
+          // Small delay between files to prevent overwhelming the system
+          if (processedCount < pdfEntries.length) {
+            await new Promise(resolve => setTimeout(resolve, 500));
+          }
+        } catch (err) {
+          console.error(`Failed to process ${name}:`, err);
+          addToast(`Failed to process ${name}. Continuing with next file...`, 'error');
+          processedCount++;
+          continue;
+        }
+
+        const safeName = name.replace(/\.pdf$/i, '');
+        const defaultExportConfig: ExportConfig = {
+          columns: [
+            { key: 'GAT_and_Gan_Detals', label: 'GAT_and_Gan_Detals', selected: true },
+            { key: 'PartNo', label: 'PartNo', selected: true },
+            { key: 'BootName', label: 'BootName', selected: true },
+            { key: 'BoothaAddress', label: 'BoothaAddress', selected: true },
+            { key: 'QA_Status', label: 'QA_Status', selected: true },
+            { key: 'confidenceScore', label: 'Accuracy_Percent', selected: true },
+            { key: 'status', label: 'VoterStatus', selected: true },
+            { key: 'ACNo', label: 'ACNo', selected: true },
+            { key: 'PartNo_Segment', label: 'PartNo_Segment', selected: true },
+            { key: 'SerialNoInPart', label: 'SerialNoInPart', selected: true },
+            { key: 'Page_Number', label: 'Page_Number', selected: true },
+            { key: 'serialNo', label: 'SrNo', selected: true },
+            { key: 'id', label: 'EPIC', selected: true },
+            { key: 'name', label: 'FullName_M', selected: true },
+            { key: 'nameEn', label: 'FullName_E', selected: true },
+            { key: 'relationType', label: 'RelationType', selected: true },
+            { key: 'relativeName', label: 'RelationName_M', selected: true },
+            { key: 'relativeNameEn', label: 'RelationName_E', selected: true },
+            { key: 'houseNo', label: 'HouseNo', selected: true },
+            { key: 'age', label: 'Age', selected: true },
+            { key: 'gender', label: 'Sex', selected: true },
+            { key: 'sourceImageFile', label: 'Source_Image_File', selected: true },
+          ],
+          scope: 'all',
+          format: 'xls',
+        };
+        await runExportForData(added, defaultExportConfig, safeName);
+
+        setIsProcessing(false);
+        setIsProcessComplete(false);
+      }
+
+      addToast(`✅ Batch extraction complete! Processed ${processedCount}/${pdfEntries.length} PDFs. Total ${totalExtracted} voters extracted.`, 'success');
+    } catch (err: any) {
+      if (err?.name === 'AbortError') {
+        addToast('Folder selection cancelled.', 'info');
+      } else {
+        console.error(err);
+        addToast('Batch extraction failed. Check console for details.', 'error');
+      }
+    } finally {
+      setIsBatchProcessing(false);
+    }
+  };
+
   const closeProcessModal = () => {
     setIsProcessing(false);
     setIsProcessComplete(false);
@@ -2544,17 +2942,17 @@ OUTPUT:` });
   };
 
   const toggleSelectAll = () => {
-    if (selectedIds.size > 0 && Array.from(selectedIds).some(id => paginatedVoters.some(v => generateCompositeId(v) === id))) {
-      // Deselect all on current page
-      const newSet = new Set(selectedIds);
-      paginatedVoters.forEach(v => newSet.delete(generateCompositeId(v)));
-      setSelectedIds(newSet);
+    if (filteredCompositeIds.length === 0) return;
+
+    const newSet = new Set(selectedIds);
+    if (isAllFilteredSelected) {
+      // Deselect all filtered/sorted records
+      filteredCompositeIds.forEach(id => newSet.delete(id));
     } else {
-      // Select all on current page
-      const newSet = new Set(selectedIds);
-      paginatedVoters.forEach(v => newSet.add(generateCompositeId(v)));
-      setSelectedIds(newSet);
+      // Select all filtered/sorted records (across all pages)
+      filteredCompositeIds.forEach(id => newSet.add(id));
     }
+    setSelectedIds(newSet);
   };
 
   // Get current user's permissions
@@ -2774,6 +3172,22 @@ Output (JSON array only):`;
     return sortedVoters.slice(startIndex, startIndex + ITEMS_PER_PAGE);
   }, [sortedVoters, currentPage]);
 
+  // Composite IDs for the currently filtered/sorted dataset (used for select-all)
+  const filteredCompositeIds = useMemo(
+    () => sortedVoters.map(v => generateCompositeId(v)),
+    [sortedVoters]
+  );
+
+  const isAnyFilteredSelected = useMemo(
+    () => filteredCompositeIds.some(id => selectedIds.has(id)),
+    [filteredCompositeIds, selectedIds]
+  );
+
+  const isAllFilteredSelected = useMemo(
+    () => filteredCompositeIds.length > 0 && filteredCompositeIds.every(id => selectedIds.has(id)),
+    [filteredCompositeIds, selectedIds]
+  );
+
   const totalPages = Math.ceil(sortedVoters.length / ITEMS_PER_PAGE);
 
   const stats = useMemo(() => {
@@ -2795,69 +3209,10 @@ Output (JSON array only):`;
     setSortConfig({ key, direction });
   };
 
-  const executeExport = (config: ExportConfig) => {
+  const executeExport = async (config: ExportConfig) => {
     const sourceData = config.scope === 'filtered' ? sortedVoters : (allVoters || []);
-    const dateStr = new Date().toISOString().slice(0, 10);
-
-    // CSV EXPORT LOGIC
-    if (config.format === 'csv') {
-        const headerRow = config.columns.map(c => c.label).join(',');
-        const rows = sourceData.map(v => {
-          return config.columns.map(col => {
-            const val = v[col.key as keyof Voter];
-            return `"${val || ''}"`;
-          }).join(',');
-        });
-        const csvContent = [headerRow, ...rows].join('\n');
-        // BOM for Excel compatibility with UTF-8 CSVs
-        const blob = new Blob(["\uFEFF" + csvContent], { type: 'text/csv;charset=utf-8;' });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.setAttribute('download', `voter_export_${dateStr}.csv`);
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-    } 
-    // EXCEL (XLS) EXPORT LOGIC - HTML Table Method
-    else {
-        const header = config.columns.map(c => `<th>${c.label}</th>`).join('');
-        const rows = sourceData.map(v => 
-          `<tr>${config.columns.map(c => {
-             // Correctly iterate with 'c' instead of using undefined 'col'
-             const val = v[c.key as keyof Voter];
-             return `<td>${val || ''}</td>`;
-          }).join('')}</tr>`
-        ).join('');
-        
-        const html = `
-          <html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40">
-          <head>
-            <!--[if gte mso 9]><xml><x:ExcelWorkbook><x:ExcelWorksheets><x:ExcelWorksheet><x:Name>Voters</x:Name><x:WorksheetOptions><x:DisplayGridlines/></x:WorksheetOptions></x:ExcelWorksheet></x:ExcelWorksheets></x:ExcelWorkbook></xml><![endif]-->
-            <meta charset="UTF-8">
-            <style>td { mso-number-format:"\@"; } </style>
-          </head>
-          <body>
-            <table>
-              <thead><tr>${header}</tr></thead>
-              <tbody>${rows}</tbody>
-            </table>
-          </body>
-          </html>
-        `;
-        
-        const blob = new Blob([html], { type: 'application/vnd.ms-excel' });
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url;
-        link.setAttribute('download', `voter_export_${dateStr}.xls`);
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
-    }
-    
+    await runExportForData(sourceData, config);
     setShowExportModal(false);
-    addToast("Export started", 'success');
   };
 
   const resetFilters = () => {
@@ -2954,7 +3309,7 @@ Output (JSON array only):`;
 
             {user.role === 'admin' && (
                 <button
-                    onClick={() => setShowUserModal(true)}
+                    onClick={openUserModal}
                     className="flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-semibold border bg-indigo-50 border-indigo-200 text-indigo-700 hover:bg-indigo-100 dark:bg-indigo-900/30 dark:border-indigo-800 dark:text-indigo-400"
                     title="Manage Users & View Employee Activity"
                 >
@@ -2965,7 +3320,7 @@ Output (JSON array only):`;
 
             {user.role === 'admin' && (
                 <button
-                    onClick={() => setShowApiKeyModal(true)}
+                    onClick={openApiKeyModal}
                     className={`hidden lg:flex items-center gap-2 px-3 py-1.5 rounded-full text-xs font-semibold border transition-colors ${apiKey ? 'bg-indigo-50 border-indigo-200 text-indigo-700 dark:bg-indigo-900/30 dark:border-indigo-800 dark:text-indigo-400' : 'bg-slate-50 border-slate-200 text-slate-500 hover:bg-slate-100 dark:bg-slate-800 dark:border-slate-700 dark:text-slate-400'}`}
                     title="Configure Gemini API Key"
                 >
@@ -3147,6 +3502,17 @@ Output (JSON array only):`;
               </select>
             </div>
 
+            {/* Batch folder -> Excel (web only, directory picker) */}
+            <button
+              type="button"
+              onClick={handleBatchFolderClick}
+              disabled={isProcessing || isBatchProcessing}
+              className="flex items-center gap-2 px-3 py-2 rounded-xl bg-indigo-50 text-indigo-700 text-xs font-semibold border border-indigo-200 hover:bg-indigo-100 disabled:opacity-60 dark:bg-indigo-900/30 dark:border-indigo-800 dark:text-indigo-300"
+            >
+              <FileSpreadsheet className="w-4 h-4" />
+              Batch folder → Excel
+            </button>
+
             <div className="flex-1"></div>
 
             <div className="flex items-center gap-3 w-full sm:w-auto">
@@ -3219,10 +3585,10 @@ Output (JSON array only):`;
                     <button 
                       onClick={toggleSelectAll} 
                       className="text-slate-400 dark:text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors focus:outline-none focus:ring-2 focus:ring-indigo-500 rounded" 
-                      aria-label="Select/Deselect All on Page"
-                      title="Select/deselect all on current page"
+                      aria-label="Select/Deselect All Filtered Records"
+                      title="Select/deselect all filtered records"
                     >
-                      {selectedIds.size > 0 && Array.from(selectedIds).some(id => paginatedVoters.some(v => generateCompositeId(v) === id)) ? 
+                      {isAnyFilteredSelected ? 
                         <CheckSquare className="w-5 h-5 text-indigo-600 dark:text-indigo-400" /> : 
                         <Square className="w-5 h-5" />
                       }
@@ -3398,8 +3764,8 @@ Output (JSON array only):`;
       
       {isProcessing && <UploadProgressModal progress={processProgress} totalVoters={newVoterCount} isComplete={isProcessComplete} onClose={closeProcessModal} title={processTitle} fileName={currentFileName} detail={processDetail} eta={processEta} batchAccuracy={lastImportStats?.avgConfidence} />}
       {showExportModal && <ExportModal onClose={() => setShowExportModal(false)} onExport={executeExport} onClear={handleClearAllData} isAdmin={user.role === 'admin'} myRecordsCount={myRecordsCount} />}
-      {showApiKeyModal && <ApiKeyModal onClose={() => setShowApiKeyModal(false)} onSave={handleSaveApiKey} />}
-      {showUserModal && <UserManagementModal onClose={() => setShowUserModal(false)} />}
+      {user.role === 'admin' && showApiKeyModal && <ApiKeyModal onClose={() => setShowApiKeyModal(false)} onSave={handleSaveApiKey} />}
+      {user.role === 'admin' && showUserModal && <UserManagementModal onClose={() => setShowUserModal(false)} />}
     </div>
   );
 };

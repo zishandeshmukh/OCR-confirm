@@ -16,11 +16,13 @@
     "electron:build:win": "npm run build && electron-builder --win",
     "electron:build:portable": "npm run build && electron-builder --win portable",
     "electron:start": "electron .",
+    "package:deployment": "node create-deployment-package.cjs",
+    "release:full": "npm run electron:build:win && npm run package:deployment",
     "postinstall": "electron-builder install-app-deps"
   },
   "dependencies": {
     "@google/genai": "latest",
-    "lucide-react": "0.344.0",
+    "lucide-react": "^0.469.0",
     "pdfjs-dist": "3.11.174",
     "react": "^19.2.0",
     "react-dom": "^19.2.0",
@@ -29,6 +31,7 @@
   "devDependencies": {
     "@types/node": "^22.14.0",
     "@vitejs/plugin-react": "^5.0.0",
+    "archiver": "^7.0.1",
     "autoprefixer": "^10.4.18",
     "concurrently": "^8.2.2",
     "electron": "^28.1.0",

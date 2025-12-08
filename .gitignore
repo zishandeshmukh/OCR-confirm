@@ -12,20 +12,6 @@ dist
 dist-ssr
 *.local
 
-# Environment variables (NEVER commit API keys)
-.env
-.env.local
-.env*.local
-
-# Test files
-test-api.cjs
-check-tier.cjs
-check-detailed-tier.cjs
-quick-check.cjs
-
-# Build outputs
-release/
-
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
@@ -36,3 +22,12 @@ release/
 *.njsproj
 *.sln
 *.sw?
+.history
+
+# Build output
+release/
+deployment-packages/
+
+# Test files
+*.pdf
+data*.pdf
