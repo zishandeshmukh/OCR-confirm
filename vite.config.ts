@@ -24,6 +24,7 @@ export default defineConfig(({ mode }) => {
         outDir: 'dist',
         emptyOutDir: true,
         rollupOptions: {
+          external: ['@sanskrit-coders/sanscript'],
           output: {
             manualChunks: {
               vendor: ['react', 'react-dom'],
