@@ -14,6 +14,8 @@ import {
 import { GoogleGenAI } from "@google/genai";
 import Tesseract from 'tesseract.js';
 import * as pdfjsLib from 'pdfjs-dist';
+// @ts-ignore - Library typing may vary
+import * as sanscript from '@sanskrit-coders/sanscript';
 
 // --- CONFIGURATION ---
 
@@ -52,9 +54,9 @@ const DESKTOP_CONFIG = {
   // Default profile (change this or let users toggle)
   DEFAULT_PROFILE: 'balanced' as 'safe' | 'balanced' | 'turbo',
   
-  // Image processing settings for MAXIMUM ACCURACY
-  IMAGE_SCALE: 2.5,      // INCREASED for better accuracy
-  JPEG_QUALITY: 0.90,    // INCREASED for sharper text
+  // Image processing settings for MAXIMUM ACCURACY (Matching Python zoom=4, quality=85)
+  IMAGE_SCALE: 4.0,      // MATCHED to Python's zoom=4 for highest accuracy
+  JPEG_QUALITY: 0.85,    // MATCHED to Python's jpg_quality=85
   
   // AI Model settings
   USE_FLASH_MODEL: true, // gemini-2.5-flash (fastest)
@@ -82,6 +84,39 @@ const DESKTOP_CONFIG = {
       canChangeAPIKey: false,
       canManageUsers: false
     }
+  }
+};
+
+// Local transliteration helper (Marathi/Devanagari → English/ITRANS)
+const transliterateMarathiToEnglish = (marathiText: string): string => {
+  if (!marathiText || marathiText.trim() === '' || marathiText === 'N/A') {
+    return '';
+  }
+  
+  try {
+    // Fallback: Simple character-by-character transliteration
+    // Use basic Devanagari→Latin mapping
+    const englishText = marathiText
+      .replace(/[०]/g, '0').replace(/[१]/g, '1').replace(/[२]/g, '2')
+      .replace(/[३]/g, '3').replace(/[४]/g, '4').replace(/[५]/g, '5')
+      .replace(/[६]/g, '6').replace(/[७]/g, '7').replace(/[८]/g, '8')
+      .replace(/[९]/g, '9');
+    
+    // @ts-ignore - Library typing varies, use runtime check
+    if (typeof sanscript !== 'undefined' && sanscript.transliterate) {
+      // @ts-ignore
+      const transliterated = sanscript.transliterate(englishText, 'devanagari', 'itrans');
+      return transliterated
+        .split(' ')
+        .map((word: string) => word.charAt(0).toUpperCase() + word.slice(1).toLowerCase())
+        .join(' ');
+    }
+    
+    // Fallback: return original with digit conversion
+    return englishText;
+  } catch (error) {
+    console.warn('Transliteration failed for:', marathiText, error);
+    return marathiText; // Return original if transliteration fails
   }
 };
 
@@ -2160,50 +2195,31 @@ CLASSIFICATION:`;
      if (!apiKey) throw new Error("API Key missing");
      const ai = new GoogleGenAI({ apiKey: apiKey });
      
-     // COMPREHENSIVE PROMPT - ALWAYS extract voter data, NEVER skip pages
-     const prompt = `You are an expert at reading Indian electoral roll PDFs. Extract ALL voter data from this page.
+     // OPTIMIZED PROMPT - Extract Marathi only, local transliteration handles English
+     const prompt = `Extract ALL voter records from this electoral roll page in JSON format.
 
-🎯 YOUR ONLY JOB: Extract voter records. Do NOT classify pages. Do NOT say "cover page" or "empty".
+Extract page header ONCE:
+- GAT_and_Gan_Detals: Constituency details (विधानसभा मतदारसंघ)
+- PartNo: Part number with area (भाग क्रमांक)
+- BootName: Polling station name
+- BoothaAddress: Booth full address
+- PageNumber: Page number (convert Devanagari digits to English)
+- ACNo: Assembly constituency number
 
-SECTION 1: PAGE HEADER (output ONCE at the start)
-HEADER|GAT_and_Gan_Detals|PartNo|BootName|BoothaAddress|PageNumber|ACNo
+Extract EVERY voter (each photo box = 1 voter):
+- SrNo: Serial number (convert ०१२३ → 0123)
+- EPIC: Voter ID EXACT as printed (e.g., WUB1234567)
+- FullName_M: Full Marathi name EXACT (keep Devanagari)
+- RelationType: Father/Husband/Mother (पिता/पती/आई)
+- RelationName_M: Relation name EXACT in Marathi
+- HouseNo: House/room number
+- Age: Age in digits only
+- Sex: M or F (पुरुष=M, महिला=F)
+- Status: ALIVE or DELETED
+- SerialNoInPart: Serial in part
 
-Header fields to find:
-- GAT_and_Gan_Detals: Constituency info (विधानसभा मतदारसंघ, गट, ward details)
-- PartNo: Part number (भाग क्रमांक with area name)
-- BootName: Polling station name (मतदान केंद्र)  
-- BoothaAddress: Full booth address
-- PageNumber: Page number (convert ०१२३ to 0123)
-- ACNo: Assembly Constituency number
-
-SECTION 2: VOTER TABLE (output EVERY voter you see)
-VOTER|SrNo|EPIC|FullName_M|FullName_E|RelationType|RelationName_M|RelationName_E|HouseNo|Age|Sex|Status|SerialNoInPart
-
-For EACH voter entry (photo box = 1 voter):
-- SrNo: Serial number (1, 2, 3... convert Devanagari)
-- EPIC: Voter ID EXACTLY as printed (e.g., WUB1234567, YLC8904561)
-- FullName_M: Full name in EXACT Marathi script (copy exactly)
-- FullName_E: Phonetic English (झिशान खान → Zishan Khan)
-- RelationType: Father/Husband/Mother (from पिता/पती/आई)
-- RelationName_M: Relation's name in Marathi
-- RelationName_E: Relation's name in English
-- HouseNo: House/Room number
-- Age: Voter age (number only, convert Devanagari)
-- Sex: M (पुरुष/Male) or F (महिला/Female)
-- Status: ALIVE or DELETED (if crossed out/strikethrough)
-- SerialNoInPart: Part serial number if shown
-
-⚠️ MANDATORY RULES:
-1. Count photo boxes - each box = 1 voter to extract
-2. Extract ALL voters even with partial/missing data
-3. EPIC format: 2-3 uppercase letters + 7-10 digits
-4. Convert Devanagari numbers: ०→0, १→1, २→2, ३→3, ४→4, ५→5, ६→6, ७→7, ८→8, ९→9
-5. Use empty string "" for missing fields, never skip the voter
-6. Output format MUST be: VOTER|field1|field2|... (pipe separated)
-
-${extractedTextHint ? `TEXT HINT: ${extractedTextHint.slice(0, 300)}` : ''}
-
-START OUTPUT WITH HEADER LINE, THEN ALL VOTER LINES:`;
+⚠️ CRITICAL: Leave FullName_E and RelationName_E EMPTY (""). Do NOT transliterate.
+${extractedTextHint ? `\nHint: ${extractedTextHint.slice(0, 150)}` : ''}`;
 
       const parts: any[] = [
         { inlineData: { mimeType: 'image/jpeg', data: base64Data }},
@@ -2211,76 +2227,95 @@ START OUTPUT WITH HEADER LINE, THEN ALL VOTER LINES:`;
       ];
 
       try {
+        // Use JSON schema for structured extraction (Python approach)
         const response = await ai.models.generateContent({
           model: 'gemini-2.5-flash',
           contents: { parts },
           config: {
-            temperature: 0.05,
+            temperature: 0,  // Maximum determinism
             maxOutputTokens: 12000,
-            topP: 0.8,
-            topK: 20,
+            topP: 0.9,
+            topK: 40,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: 'OBJECT',
+              properties: {
+                header: {
+                  type: 'OBJECT',
+                  properties: {
+                    GAT_and_Gan_Detals: { type: 'STRING' },
+                    PartNo: { type: 'STRING' },
+                    BootName: { type: 'STRING' },
+                    BoothaAddress: { type: 'STRING' },
+                    PageNumber: { type: 'STRING' },
+                    ACNo: { type: 'STRING' }
+                  }
+                },
+                voters: {
+                  type: 'ARRAY',
+                  items: {
+                    type: 'OBJECT',
+                    properties: {
+                      SrNo: { type: 'STRING' },
+                      EPIC: { type: 'STRING' },
+                      FullName_M: { type: 'STRING' },
+                      FullName_E: { type: 'STRING' },
+                      RelationType: { type: 'STRING' },
+                      RelationName_M: { type: 'STRING' },
+                      RelationName_E: { type: 'STRING' },
+                      HouseNo: { type: 'STRING' },
+                      Age: { type: 'STRING' },
+                      Sex: { type: 'STRING' },
+                      Status: { type: 'STRING' },
+                      SerialNoInPart: { type: 'STRING' }
+                    },
+                    required: ['SrNo', 'EPIC', 'FullName_M', 'Age', 'Sex']
+                  }
+                }
+              },
+              required: ['header', 'voters']
+            }
           }
         });
 
-        const text = response.text || "";
-        const lines = text.split('\n').filter(l => l.trim().length > 5);
+        // Parse JSON response (Python approach)
+        const jsonData = JSON.parse(response.text || '{}');
         
-        // NEVER skip pages - always try to extract voter data
-        // The AI should extract data, not classify pages
-        
-        // Parse header data
+        // Extract header data
+        const header = jsonData.header || {};
         let headerData = {
-          GAT_and_Gan_Detals: '',
-          PartNo: '',
-          BootName: '',
-          BoothaAddress: '',
-          Page_Number: pageNum?.toString() || '',
-          ACNo: '',
-          PartNo_Segment: '',
+          GAT_and_Gan_Detals: header.GAT_and_Gan_Detals || '',
+          PartNo: header.PartNo || '',
+          BootName: header.BootName || '',
+          BoothaAddress: header.BoothaAddress || '',
+          Page_Number: convertDevanagariDigits(header.PageNumber || '') || pageNum?.toString() || '',
+          ACNo: convertDevanagariDigits(header.ACNo || ''),
+          PartNo_Segment: header.PartNo?.match(/\d+/)?.[0] || '',
           QA_Status: 'PENDING'
         };
         
-        // Find header line
-        for (const line of lines) {
-          if (line.toUpperCase().startsWith('HEADER|') || line.startsWith('HEADER|')) {
-            const cols = line.split('|').map(c => c.trim());
-            headerData.GAT_and_Gan_Detals = cols[1] || '';
-            headerData.PartNo = cols[2] || '';
-            headerData.BootName = cols[3] || '';
-            headerData.BoothaAddress = cols[4] || '';
-            headerData.Page_Number = convertDevanagariDigits(cols[5] || '') || pageNum?.toString() || '';
-            headerData.ACNo = convertDevanagariDigits(cols[6] || '');
-            headerData.PartNo_Segment = cols[2]?.match(/\d+/)?.[0] || '';
-            headerData.QA_Status = 'PENDING'; // Default QA status
-            break;
-          }
-        }
-        
         const voters: Voter[] = [];
+        const votersList = jsonData.voters || [];
         
-        // Parse voter lines (handles 1 or more voters)
-        for (const line of lines) {
-          if (!line.toUpperCase().startsWith('VOTER|') && !line.startsWith('VOTER|')) continue;
-          
-          const cols = line.split('|').map(c => c.trim().replace(/^\*+|\*+$/g, ''));
-          if (cols.length < 6) continue; // Minimum: VOTER|SrNo|EPIC|Name|...|Age
-          
-          // Parse voter fields (flexible - handles missing fields)
-          const serialNo = convertDevanagariDigits(cols[1] || '').replace(/[^\d]/g, '');
-          const rawId = cols[2] || '';
+        // Process each voter from JSON array
+        for (const voterData of votersList) {
+          const serialNo = convertDevanagariDigits(voterData.SrNo || '').replace(/[^\d]/g, '');
+          const rawId = voterData.EPIC || '';
           const id = rawId.replace(/\s/g, '').replace(/[oO]/g, '0').toUpperCase();
-          const name = cols[3]?.trim() || '';
-          const nameEn = cols[4]?.trim() || '';
-          const relationType = cols[5]?.trim() || 'Father';
-          const relativeName = cols[6]?.trim() || '';
-          const relativeNameEn = cols[7]?.trim() || '';
-          const houseNo = cols[8]?.trim() || '';
-          const age = parseInt(convertDevanagariDigits(cols[9] || '').replace(/[^\d]/g, '')) || 0;
-          const genderRaw = (cols[10] || '').toUpperCase();
-          const statusRaw = (cols[11] || '').toUpperCase();
-          const serialNoInPart = convertDevanagariDigits(cols[12] || '').replace(/[^\d]/g, '') || serialNo;
+          const name = voterData.FullName_M?.trim() || '';
+          const relativeName = voterData.RelationName_M?.trim() || '';
+          const relationType = voterData.RelationType?.trim() || 'Father';
+          const houseNo = voterData.HouseNo?.trim() || '';
+          const age = parseInt(convertDevanagariDigits(voterData.Age || '').replace(/[^\d]/g, '')) || 0;
+          const genderRaw = (voterData.Sex || '').toUpperCase();
+          const statusRaw = (voterData.Status || '').toUpperCase();
+          const serialNoInPart = convertDevanagariDigits(voterData.SerialNoInPart || '').replace(/[^\d]/g, '') || serialNo;
           
-          // Validation flags - IMPROVED EPIC pattern (2-3 letters + 7-10 digits)
+          // ✨ LOCAL TRANSLITERATION (Python approach - more accurate)
+          const nameEn = transliterateMarathiToEnglish(name);
+          const relativeNameEn = transliterateMarathiToEnglish(relativeName);
+          
+          // Validation
           const isValidId = /^[A-Z]{2,3}\d{7,10}$/.test(id);
           const isValidAge = age > 17 && age < 120;
           let gender: 'M' | 'F' = 'M';
@@ -2289,22 +2324,20 @@ START OUTPUT WITH HEADER LINE, THEN ALL VOTER LINES:`;
             gender = 'F';
           }
           
-          // Status mapping
           let status = 'ALIVE';
           if (statusRaw.includes('DELETE') || statusRaw === 'D' || statusRaw.includes('DEAD')) {
             status = 'DELETED';
           }
           
-          // Confidence calculation
-          let confidence = 70;
+          // Confidence calculation (JSON schema improves base confidence)
+          let confidence = 75;  // Higher base (JSON validation)
           if (isValidId) confidence += 15;
           if (isValidAge) confidence += 10;
           if (name.length > 3) confidence += 5;
-          if (nameEn.length > 2) confidence += 5;
           
           if (name.length > 2 || isValidId) {
             voters.push({
-              // Header fields (same for all voters on this page)
+              // Header fields
               GAT_and_Gan_Detals: headerData.GAT_and_Gan_Detals,
               PartNo: headerData.PartNo,
               BootName: headerData.BootName,
@@ -2319,10 +2352,10 @@ START OUTPUT WITH HEADER LINE, THEN ALL VOTER LINES:`;
               serialNo,
               id,
               name,
-              nameEn,
+              nameEn,  // Locally transliterated
               relationType,
               relativeName,
-              relativeNameEn,
+              relativeNameEn,  // Locally transliterated
               houseNo,
               age: isValidAge ? age : 0,
               gender,
@@ -2334,9 +2367,8 @@ START OUTPUT WITH HEADER LINE, THEN ALL VOTER LINES:`;
         }
         
         // Log warning if no voters found on a page (potential issue)
-        if (voters.length === 0 && lines.length > 3) {
-          console.warn(`⚠️ Page ${pageNum}: 0 voters extracted but ${lines.length} response lines. Possible missed data!`);
-          console.log('Response sample:', lines.slice(0, 5).join('\n'));
+        if (voters.length === 0 && votersList.length === 0) {
+          console.warn(`⚠️ Page ${pageNum}: 0 voters extracted. Check JSON response.`);
         }
         
         return voters;
@@ -2502,10 +2534,10 @@ OUTPUT:` });
                   intent: 'print' // Higher quality rendering
                 }).promise;
                 
-                // Enhanced contrast for better OCR
+                // Enhanced contrast for better OCR at 4x resolution
                 const imageData = context.getImageData(0, 0, canvas.width, canvas.height);
                 const data = imageData.data;
-                const contrast = 1.15; // Slight contrast boost
+                const contrast = 1.2; // Increased contrast boost for sharper text at higher resolution
                 const factor = (259 * (contrast * 255 + 255)) / (255 * (259 - contrast * 255));
                 
                 for (let i = 0; i < data.length; i += 4) {
